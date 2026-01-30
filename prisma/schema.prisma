@@ -1,0 +1,345 @@
+// Don't forget to run: npx prisma db push
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// global enums
+enum RoleType {
+  SUPER_ADMIN
+  ORG_OWNER
+  ORG_ADMIN
+  MANAGER
+  ORG_MEMBER
+  VIEWER
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  TRIALING
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+// ---------------------------------------------------------
+// CORE IDENTITY & AUTH
+// ---------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  name          String?
+  passwordHash  String?   // For email/pass auth
+  image         String?
+  status        String    @default("ACTIVE") // ACTIVE, SUSPENDED
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  
+  isSuperAdmin  Boolean   @default(false)
+  
+  // Relations
+  memberships   Member[]
+  activityLogs  ActivityLog[]
+  tickets       SupportTicket[]
+  messages      TicketMessage[]
+  whiteLabelAdmins WhiteLabelAdmin[]
+
+  @@index([email])
+}
+
+model Organization {
+  id            String    @id @default(cuid())
+  name          String
+  slug          String    @unique
+  status        String    @default("ACTIVE") // ACTIVE, SUSPENDED
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Billing
+  planId        String?
+  plan          Plan?     @relation(fields: [planId], references: [id])
+  subscription  Subscription?
+
+  // White Label (Reseller)
+  whiteLabelId  String?
+  whiteLabel    WhiteLabel? @relation(fields: [whiteLabelId], references: [id])
+
+  // Relations
+  members       Member[]
+  activityLogs  ActivityLog[]
+  apiKeys       ApiKey[]
+  webhooks      WebhookEndpoint[]
+  
+  // Usage tracking
+  storageUsed   Int       @default(0) // in bytes
+  
+  @@index([slug])
+  @@index([whiteLabelId])
+}
+
+// ---------------------------------------------------------
+// WHITE LABEL PARTNERS (Reseller Tier)
+// ---------------------------------------------------------
+
+model WhiteLabel {
+  id            String    @id @default(cuid())
+  name          String
+  slug          String    @unique
+  status        String    @default("ACTIVE") // ACTIVE, SUSPENDED, PENDING
+  
+  // Contact
+  contactEmail  String?
+  contactName   String?
+  
+  // Relations
+  organizations Organization[]
+  admins        WhiteLabelAdmin[]
+  branding      WhiteLabelBranding?
+  subscription  WhiteLabelSubscription?
+  
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  
+  @@index([slug])
+  @@index([status])
+}
+
+model WhiteLabelBranding {
+  id                String    @id @default(cuid())
+  whiteLabelId      String    @unique
+  whiteLabel        WhiteLabel @relation(fields: [whiteLabelId], references: [id], onDelete: Cascade)
+  
+  // Visual Branding
+  logoUrl           String?
+  faviconUrl        String?
+  primaryColor      String    @default("#6366f1")
+  secondaryColor    String    @default("#8b5cf6")
+  accentColor       String?
+  
+  // Domain & Email
+  customDomain      String?
+  emailFromName     String?
+  emailFromAddress  String?
+  
+  // Advanced Customization
+  customCSS         String?   @db.Text
+  customTheme       Json?
+  loginPageHtml     String?   @db.Text
+  
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+model WhiteLabelAdmin {
+  id            String    @id @default(cuid())
+  userId        String
+  whiteLabelId  String
+  role          String    @default("ADMIN") // ADMIN, OWNER
+  
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  whiteLabel    WhiteLabel @relation(fields: [whiteLabelId], references: [id], onDelete: Cascade)
+  
+  createdAt     DateTime  @default(now())
+  
+  @@unique([userId, whiteLabelId])
+  @@index([whiteLabelId])
+}
+
+model WhiteLabelSubscription {
+  id                String    @id @default(cuid())
+  whiteLabelId      String    @unique
+  whiteLabel        WhiteLabel @relation(fields: [whiteLabelId], references: [id], onDelete: Cascade)
+  
+  tier              String    @default("STARTER") // STARTER, PRO, ENTERPRISE
+  maxOrganizations  Int       @default(10)
+  maxUsers          Int       @default(100)
+  
+  // Revenue Sharing
+  commissionRate    Float     @default(0.20) // 20% platform fee
+  monthlyFee        Int       @default(0) // in cents
+  
+  status            SubscriptionStatus @default(TRIALING)
+  currentPeriodEnd  DateTime?
+  
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+}
+
+model Member {
+  id            String    @id @default(cuid())
+  userId        String
+  orgId         String
+  role          RoleType  @default(ORG_MEMBER)
+  joinedAt      DateTime  @default(now())
+
+  user          User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  // Business Logic Relations
+  managedDepartment Department? @relation("DepartmentHead")
+  departmentId      String?
+  department        Department? @relation("DepartmentMembers", fields: [departmentId], references: [id])
+  
+  managedProjects   Project[]   @relation("ProjectManager")
+  assignedTasks     Task[]      @relation("TaskAssignee")
+  createdTasks      Task[]      @relation("TaskCreator")
+  
+  shifts            Shift[]
+  shiftRequests     ShiftRequest[]
+
+  @@unique([userId, orgId])
+}
+
+// ---------------------------------------------------------
+// BILLING & PLANS
+// ---------------------------------------------------------
+
+model Plan {
+  id            String    @id @default(cuid())
+  name          String    // e.g. "Pro", "Enterprise"
+  priceMonthly  Int       // in cents
+  priceYearly   Int       // in cents
+  
+  // Limits & Features (JSON for flexibility)
+  limits        Json?     // { "maxUsers": 10, "maxProjects": 5 }
+  features      Json?     // [ "audit_logs", "sso" ]
+  
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  organizations Organization[]
+}
+
+model Subscription {
+  id            String    @id @default(cuid())
+  orgId         String    @unique
+  organization  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  
+  stripeCustomerId String?
+  stripeSubscriptionId String?
+  status        SubscriptionStatus @default(TRIALING)
+  currentPeriodEnd DateTime?
+  
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------
+// SYSTEM & SECURITY
+// ---------------------------------------------------------
+
+model ActivityLog {
+  id            String    @id @default(cuid())
+  action        String    // e.g. "LOGIN", "UPDATE_BILLING"
+  metadata      Json?     // Details relating to action
+  ipAddress     String?
+  userAgent     String?
+  
+  userId        String?
+  user          User?     @relation(fields: [userId], references: [id])
+  orgId         String?
+  organization  Organization? @relation(fields: [orgId], references: [id])
+  
+  createdAt     DateTime  @default(now())
+}
+
+model FeatureFlag {
+  id            String    @id @default(cuid())
+  key           String    @unique // e.g. "beta_ai_assistant"
+  description   String?
+  isEnabled     Boolean   @default(false)
+  
+  // Enterprise Controls
+  scope         String    @default("GLOBAL") // GLOBAL, PER_ORG, PER_USER
+  rolloutPercent Int      @default(100)
+  rules         Json?     // Targeting rules (e.g. specific orgs)
+  
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+}
+
+model ApiKey {
+  id            String    @id @default(cuid())
+  key           String    @unique // sk_live_...
+  name          String?   // "Production Server"
+  
+  orgId         String
+  organization  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  
+  permissions   Json?     // ["read:users", "write:billing"]
+  lastUsedAt    DateTime?
+  expiresAt     DateTime?
+  
+  createdAt     DateTime  @default(now())
+}
+
+model WebhookEndpoint {
+  id            String    @id @default(cuid())
+  url           String
+  events        Json      // ["user.created", "invoice.paid"]
+  secret        String    // Signing secret
+  isActive      Boolean   @default(true)
+  
+  orgId         String
+  organization  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  
+  createdAt     DateTime  @default(now())
+}
+
+model SystemSetting {
+  key           String    @id
+  value         Json
+  description   String?
+  updatedAt     DateTime  @updatedAt
+}
+
+// ---------------------------------------------------------
+// SUPPORT
+// ---------------------------------------------------------
+
+model SupportTicket {
+  id            String    @id @default(cuid())
+  subject       String
+  priority      TicketPriority @default(MEDIUM)
+  status        TicketStatus   @default(OPEN)
+  
+  userId        String
+  user          User      @relation(fields: [userId], references: [id])
+  
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  
+  messages      TicketMessage[]
+}
+
+model TicketMessage {
+  id            String    @id @default(cuid())
+  ticketId      String
+  ticket        SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  
+  userId        String?   // Null if system message
+  user          User?     @relation(fields: [userId], references: [id])
+  message       String
+  
+  createdAt     DateTime  @default(now())
+}
